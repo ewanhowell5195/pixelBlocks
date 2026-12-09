@@ -1,0 +1,7 @@
+{
+  "type": "module",
+  "dependencies": {
+    "minecraft-asset-loader": "^1.5.4",
+    "skia-canvas": "^1.0.2"
+  }
+}
