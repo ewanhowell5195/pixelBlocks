@@ -67,8 +67,29 @@ function tileFeatures(data) {
 }
 
 function targetFeatures(own, split) {
-  const cells = Array.from({ length: grid * grid }, (e, i) => split && split[0](i) ? split[1] : own)
-  return { mean: average(cells), cells }
+  const cells = new Float64Array(grid * grid * 3)
+  const sum = [0, 0, 0]
+  for (let i = 0; i < grid * grid; i++) {
+    const c = split && split[0](i) ? split[1] : own
+    cells[i * 3] = c[0]
+    cells[i * 3 + 1] = c[1]
+    cells[i * 3 + 2] = c[2]
+    sum[0] += c[0]
+    sum[1] += c[1]
+    sum[2] += c[2]
+  }
+  return { mean: sum.map(v => v / (grid * grid)), cells }
+}
+
+function packFeatures(textures) {
+  const order = Array.from(textures.keys()).sort((a, b) => textures[a][4].mean[0] - textures[b][4].mean[0])
+  const means = new Float64Array(textures.length * 3)
+  const cells = new Float64Array(textures.length * grid * grid * 3)
+  for (let i = 0; i < order.length; i++) {
+    means.set(textures[order[i]][4].mean, i * 3)
+    cells.set(textures[order[i]][4].cells.flat(), i * grid * grid * 3)
+  }
+  return { textures: order.map(i => textures[i]), means, cells }
 }
 
 const getFiles = async function*(dir) {
@@ -175,7 +196,7 @@ const dither = Array(8*8).fill(0).map((e, i) => {
 
 export default (img, mode = "all", dithering = true, options = {}) => {
   const { colourWeight, spatialWeight, edgeThreshold, keepBlack } = { ...defaults, ...options }
-  const blockTextures = blockifyTypes[mode].textures
+  const { textures: blockTextures, means, cells } = blockifyTypes[mode].packed ??= packFeatures(blockifyTypes[mode].textures)
   const darkest = Math.min(...blockTextures.map(t => brightness(t[1])))
 
   const imgCanvas = new Canvas(img.width, img.height)
@@ -216,6 +237,25 @@ export default (img, mode = "all", dithering = true, options = {}) => {
     return pixels[ny * width + nx] ?? own
   }
 
+  const cellCount = grid * grid
+  const stride = cellCount * 3
+  let lastBest = -1
+
+  function scoreTile(t, targets, limit) {
+    const m = t * 3
+    const base = t * stride
+    let best = Infinity
+    for (const target of targets) {
+      const colour = colourWeight * ((means[m] - target.mean[0]) ** 2 + (means[m + 1] - target.mean[1]) ** 2 + (means[m + 2] - target.mean[2]) ** 2)
+      if (colour >= limit || colour >= best) continue
+      const targetCells = target.cells
+      let spatial = 0
+      for (let i = 0; i < stride; i++) spatial += (cells[base + i] - targetCells[i]) ** 2
+      best = Math.min(best, colour + spatialWeight * spatial / cellCount)
+    }
+    return best
+  }
+
   function bestTile(x, y) {
     const ownRgb = pixels[y * width + x]
     const around = sides.map(([dx, dy, on]) => [on, neighbour(x, y, dx, dy, ownRgb)])
@@ -228,23 +268,37 @@ export default (img, mode = "all", dithering = true, options = {}) => {
     const splits = around.map(([on, c]) => [on, toLab(c)]).filter(([, lab]) => distance(lab, own) > edgeThreshold)
     const targets = [targetFeatures(own)].concat(splits.map(split => targetFeatures(own, split)))
 
-    let best
+    if (keepBlack && brightness(ownRgb) < darkest / 2) {
+      colourMap.set(key, blackTile)
+      return blackTile
+    }
+
+    let best = lastBest
     let bestScore = Infinity
-    for (const t of blockTextures) {
-      const tile = t[4]
-      for (const target of targets) {
-        let spatial = 0
-        for (let i = 0; i < target.cells.length; i++) spatial += distance(tile.cells[i], target.cells[i])
-        const score = colourWeight * distance(tile.mean, target.mean) + spatialWeight * spatial / target.cells.length
-        if (score < bestScore) {
-          bestScore = score
-          best = t
-        }
+    if (lastBest !== -1) bestScore = scoreTile(lastBest, targets, Infinity)
+    const low = Math.min(...targets.map(target => target.mean[0]))
+    const high = Math.max(...targets.map(target => target.mean[0]))
+    let start = 0
+    while (start < blockTextures.length && means[start * 3] < low) start++
+    for (let t = start; t < blockTextures.length; t++) {
+      if (means[t * 3] > high && colourWeight * (means[t * 3] - high) ** 2 >= bestScore) break
+      const score = scoreTile(t, targets, bestScore)
+      if (score < bestScore) {
+        bestScore = score
+        best = t
       }
     }
-    if (keepBlack && brightness(ownRgb) < darkest / 2) best = blackTile
-    colourMap.set(key, best)
-    return best
+    for (let t = start - 1; t >= 0; t--) {
+      if (colourWeight * (low - means[t * 3]) ** 2 >= bestScore) break
+      const score = scoreTile(t, targets, bestScore)
+      if (score < bestScore) {
+        bestScore = score
+        best = t
+      }
+    }
+    lastBest = best
+    colourMap.set(key, blockTextures[best])
+    return blockTextures[best]
   }
 
   for (let y = 0; y < height; y++) {
