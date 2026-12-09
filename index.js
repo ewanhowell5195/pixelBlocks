@@ -72,7 +72,7 @@ for (let i = 0; i < files.length; i += 50) {
           ctx.drawImage(img, 0, 0, downscaled.width, downscaled.height)
           img = downscaled
         }
-        const blockified = blockify(img, "allcreative")
+        const blockified = blockify(img, "allcreative", true, { keepBlack: input.replaceAll("\\", "/").startsWith("assets/minecraft/textures/environment/celestial/moon/") })
         return blockified.saveAs(output).then(() => {
           console.log(`Blockified "${input}"`)  
         }).catch(() => {

@@ -5,6 +5,72 @@ import fs from "node:fs"
 const mode = "sidecreative"
 const dithering = true
 
+const grid = 4
+const cellSize = 16 / grid
+
+export const defaults = {
+  colourWeight: 1,
+  spatialWeight: 0.5,
+  edgeThreshold: 0.01,
+  keepBlack: false
+}
+
+const sides = [
+  [0, -1, i => i < grid],
+  [0, 1, i => i >= grid * (grid - 1)],
+  [-1, 0, i => i % grid === 0],
+  [1, 0, i => i % grid === grid - 1]
+]
+
+const distance = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2
+
+const linear = Array.from({ length: 256 }, (e, c) => {
+  c /= 255
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+})
+
+function oklab(r, g, b) {
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+  return [
+    0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+    1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+    0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+  ]
+}
+
+function average(colours) {
+  const sum = [0, 0, 0]
+  for (const c of colours) {
+    sum[0] += c[0]
+    sum[1] += c[1]
+    sum[2] += c[2]
+  }
+  return sum.map(v => v / colours.length)
+}
+
+function tileFeatures(data) {
+  const lab = []
+  for (let i = 0; i < data.length; i += 4) lab.push(oklab(linear[data[i]], linear[data[i + 1]], linear[data[i + 2]]))
+  const cells = []
+  for (let cy = 0; cy < grid; cy++) {
+    for (let cx = 0; cx < grid; cx++) {
+      const pixels = []
+      for (let y = cy * cellSize; y < (cy + 1) * cellSize; y++) {
+        for (let x = cx * cellSize; x < (cx + 1) * cellSize; x++) pixels.push(lab[y * 16 + x])
+      }
+      cells.push(average(pixels))
+    }
+  }
+  return { mean: average(lab), cells }
+}
+
+function targetFeatures(own, split) {
+  const cells = Array.from({ length: grid * grid }, (e, i) => split && split[0](i) ? split[1] : own)
+  return { mean: average(cells), cells }
+}
+
 const getFiles = async function*(dir) {
   const dirents = await fs.promises.readdir(dir, { withFileTypes: true })
   for (const dirent of dirents) {
@@ -79,7 +145,7 @@ for (const [f, baseCategories, creative] of blockifyFiles) {
       ctx.putImageData(new ImageData(data, 16, 16), 0, 0)
     }
     const rgb = `${r},${g},${b}`
-    textures.push([canvas, [r, g, b], path.basename(f, ".png"), i > 0])
+    textures.push([canvas, [r, g, b], path.basename(f, ".png"), i > 0, tileFeatures(data)])
   }
 
   for (const category of categories) {
@@ -88,11 +154,13 @@ for (const [f, baseCategories, creative] of blockifyFiles) {
   }
 }
 
-for (const type of Object.values(blockifyTypes)) {
-  type.colours = type.textures.map(e => e[1])
-}
+const brightness = c => linear[c[0]] + linear[c[1]] + linear[c[2]]
 
-const distance = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2
+const blackCanvas = new Canvas(16, 16)
+const blackCtx = blackCanvas.getContext("2d")
+blackCtx.fillStyle = "#000"
+blackCtx.fillRect(0, 0, 16, 16)
+const blackTile = [blackCanvas, [0, 0, 0], "black", false, tileFeatures(blackCtx.getImageData(0, 0, 16, 16).data)]
 
 const ditherScale = 3
 const ditherDelta = 1 << (5 - ditherScale)
@@ -105,9 +173,10 @@ const dither = Array(8*8).fill(0).map((e, i) => {
   ) >> ditherScale) - ditherDelta
 })
 
-export default (img, mode = "all", dithering = true) => {
+export default (img, mode = "all", dithering = true, options = {}) => {
+  const { colourWeight, spatialWeight, edgeThreshold, keepBlack } = { ...defaults, ...options }
   const blockTextures = blockifyTypes[mode].textures
-  const blockColours = blockifyTypes[mode].colours
+  const darkest = Math.min(...blockTextures.map(t => brightness(t[1])))
 
   const imgCanvas = new Canvas(img.width, img.height)
   const imgCtx = imgCanvas.getContext("2d")
@@ -121,23 +190,68 @@ export default (img, mode = "all", dithering = true) => {
   const colourMap = new Map()
   const used = {}
 
-  const nearestColour = colour => blockColours.reduce((a, v, i) => distance(colour, v) < a[0] ? [distance(colour, v), i] : a, [Infinity, 0])[1]
-
   const width = img.width
   const height = img.height
+
+  const pixels = []
   for (let i = 0; i < data.length; i += 4) {
-    if (data[i + 3] !== 0) {
-      const col = data.slice(i, i + 3)
-      if (dithering && width > 32 && height > 32) {
-        const d = dither[(((i / 4 / width) | 0) & 7) << 3 | ((i / 4 % width) & 7)]
-        col[0] += d
-        col[1] += d
-        col[2] += d
+    if (data[i + 3] === 0) {
+      pixels.push(null)
+      continue
+    }
+    const col = data.slice(i, i + 3)
+    if (dithering && width > 32 && height > 32) {
+      const d = dither[(((i / 4 / width) | 0) & 7) << 3 | ((i / 4 % width) & 7)]
+      col[0] += d
+      col[1] += d
+      col[2] += d
+    }
+    pixels.push(col)
+  }
+
+  function neighbour(x, y, dx, dy, own) {
+    const nx = x + dx
+    const ny = y + dy
+    if (nx < 0 || ny < 0 || nx >= width || ny >= height) return own
+    return pixels[ny * width + nx] ?? own
+  }
+
+  function bestTile(x, y) {
+    const ownRgb = pixels[y * width + x]
+    const around = sides.map(([dx, dy, on]) => [on, neighbour(x, y, dx, dy, ownRgb)])
+    const key = [ownRgb].concat(around.map(e => e[1])).join(";")
+    const cached = colourMap.get(key)
+    if (cached) return cached
+
+    const toLab = c => oklab(linear[c[0]], linear[c[1]], linear[c[2]])
+    const own = toLab(ownRgb)
+    const splits = around.map(([on, c]) => [on, toLab(c)]).filter(([, lab]) => distance(lab, own) > edgeThreshold)
+    const targets = [targetFeatures(own)].concat(splits.map(split => targetFeatures(own, split)))
+
+    let best
+    let bestScore = Infinity
+    for (const t of blockTextures) {
+      const tile = t[4]
+      for (const target of targets) {
+        let spatial = 0
+        for (let i = 0; i < target.cells.length; i++) spatial += distance(tile.cells[i], target.cells[i])
+        const score = colourWeight * distance(tile.mean, target.mean) + spatialWeight * spatial / target.cells.length
+        if (score < bestScore) {
+          bestScore = score
+          best = t
+        }
       }
-      const colString = col.toString()
-      const tex = colourMap.get(colString) ?? blockTextures[nearestColour(col)]
-      colourMap.set(colString, tex)
-      ctx.drawImage(tex[0], (i / 4 % img.width) * 16, Math.floor(i / 4 / img.width) * 16)
+    }
+    if (keepBlack && brightness(ownRgb) < darkest / 2) best = blackTile
+    colourMap.set(key, best)
+    return best
+  }
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (!pixels[y * width + x]) continue
+      const tex = bestTile(x, y)
+      ctx.drawImage(tex[0], x * 16, y * 16)
       used[tex[2]] = used[tex[2]] ? used[tex[2]] + 1 : 1
     }
   }
